@@ -4,7 +4,7 @@
 
 A multi-agent LLM system built from small typed parts (planner, tool-using researcher, coder/analyst, critic/verifier) and an honest test of whether it is worth it: the same model and tools, run as one agent, as a team, and as a team with a critic, on public benchmarks with checkable answers, scored with [llm-eval-harness](https://github.com/Mayur074/llm-eval-harness).
 
-Status: day 1 of 14 (see [ROADMAP.md](ROADMAP.md) and [PROGRESS.md](PROGRESS.md)). The core layer is done: messages, typed tools, the chat model interface, budgets and the single tool-loop agent. No experiment has been run yet, so there are no results below.
+Status: day 2 of 14 (see [ROADMAP.md](ROADMAP.md) and [PROGRESS.md](PROGRESS.md)). Done: messages, typed tools, the chat model interface, budgets, the single tool-loop agent, span tracing to JSONL with a summary CLI, and retries for transient model errors. No experiment has been run yet, so there are no results below.
 
 ## The problem
 
@@ -28,11 +28,14 @@ flowchart LR
     S --> V[critic / verifier<br/>day 7]
     V -->|accept| A[answer]
     V -->|revise| O
-    subgraph core [core, day 1]
+    subgraph core [core, days 1 and 2]
         T[ToolAgent loop] --- TR[ToolRegistry]
         T --- B[BudgetTracker]
         T --- M[ChatModel]
+        T --- RP[RetryPolicy]
+        T --- TC[Tracer]
     end
+    TC --> J[(trace.jsonl)] --> CLI[mas-trace<br/>summary, tree]
 ```
 
 Every role is a `ToolAgent` with its own system prompt, tool subset and budget share; the budget tracker is shared, so the team can't spend more than the run's total.
@@ -45,7 +48,9 @@ Every role is a `ToolAgent` with its own system prompt, tool subset and budget s
 | `mas.tools` | `@tool` turns a typed Python function into a tool: the JSON schema the model sees and the validation of what it sends back come from one pydantic model built from the signature, with descriptions taken from the docstring. Exports OpenAI and Anthropic tool shapes. Bad arguments, unknown tools and tool exceptions come back to the model as error results it can act on; budget stops pass through. Long outputs are truncated with a marker. |
 | `mas.llm` | `ChatModel` interface, `ChatParams`, `Pricing`, and `ScriptedChatModel`, which replays a script of turns (answers, tool calls, exceptions, or functions of the conversation) so agent logic is tested without a network. |
 | `mas.budget` | `Budget` (steps, tool calls, tokens, cost, wall time) and `BudgetTracker`, checked before each model or tool call. Trackers nest: a sub-agent's spending is charged to its parent too. |
-| `mas.agent` | `ToolAgent`: the model, tools, repeat loop. Returns an `AgentResult` with the answer, stop reason (`final_answer`, `budget`, `error`), full transcript, tool results and usage. |
+| `mas.agent` | `ToolAgent`: the model, tools, repeat loop. Returns an `AgentResult` with the answer, stop reason (`final_answer`, `budget`, `error`), full transcript, tool results and usage. Every run is traced and every model call goes through the retry policy. |
+| `mas.retry` | `RetryPolicy` (capped exponential backoff, full or equal jitter, Retry-After honoured) and `call_with_retries`. Only `TransientModelError` is retried; each retry is charged to the run budget's `max_retries`, and a wait that would overrun the wall-time budget is not started. `error_from_status` and `parse_retry_after` for the HTTP backends. |
+| `mas.tracing` | `Tracer` opens nested spans (`run`, `agent`, `model_call`, `tool_call`) found through a context variable, with usage, attributes and events (retries). Sinks: in-memory and JSONL. `read_trace`, `summarize`, `render_tree`, and the `mas-trace` CLI. Prompt and output capture can be turned off or truncated. |
 
 ## Quick start
 
@@ -53,7 +58,7 @@ Every role is a `ToolAgent` with its own system prompt, tool subset and budget s
 git clone https://github.com/Mayur074/multi-agent-system && cd multi-agent-system
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-pytest          # 96 tests, offline, under a second
+pytest          # 161 tests, offline, under a second
 ruff check src tests
 ```
 
@@ -82,6 +87,30 @@ result = ToolAgent(model, tools=ToolRegistry([add])).run("What is 2 + 3?", Budge
 print(result.answer, result.stop_reason, result.usage.steps)   # 2 + 3 = 5 final_answer 2
 ```
 
+### Tracing a run
+
+```bash
+python examples/traced_run.py traces/demo.jsonl   # two scripted agents, one 429, one bad tool argument
+mas-trace summary traces/demo.jsonl
+mas-trace tree traces/demo.jsonl
+```
+
+Output of the tree command for that example (scripted models, so the token counts are word counts and the durations are just Python overhead plus the 10 ms Retry-After wait):
+
+```
+run demo  10.8ms
+  agent planner  10.4ms
+    model_call scripted-planner  10.2ms  tok 17/9  retries 1
+  agent solver  0.4ms
+    model_call scripted-solver  0.0ms  tok 43/5
+    tool_call multiply  0.0ms  [error: invalid_arguments]
+    model_call scripted-solver  0.0ms  tok 65/5
+    tool_call multiply  0.0ms
+    model_call scripted-solver  0.0ms  tok 71/5
+```
+
+`mas-trace summary` adds totals (tokens, cost, retries, model latency p50/p95), a per-agent table (model calls, tool calls and errors, retries, tokens, cost, stop reasons) and a per-tool table (calls, errors by type, mean and p95 latency). These are the raw material for the cost and failure-mode analysis in the experiments.
+
 Real backends (OpenAI-compatible endpoints including vLLM and Ollama, and Anthropic) arrive on day 3. API keys are read only from `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`.
 
 ## Results
@@ -93,12 +122,16 @@ None yet. The experiments (single vs multi-agent vs multi-agent with critic on G
 - **Tool errors go back to the model, budget stops don't.** A wrong argument from a small model is normal and recoverable, so the agent sees `Error: invalid arguments: b: Field required` and can retry. A budget stop is a decision to end the run, so it is a separate exception family (`AgentStop`) that tool execution never catches.
 - **One source for schema and validation.** The tool schema is generated from the same pydantic model that validates the call, so they can't drift.
 - **Budgets are checked before work, not after.** Stopping after a call saves nothing. Tokens are only known after a call, so each call's `max_tokens` is shrunk to what is left, which bounds the overshoot. A tool call is also refused when no model step is left to read its result.
+- **Retries are part of the budget.** In a team, every agent hits the same rate limit at the same moment. A per-call retry limit alone lets retries grow with team size, so retries also count against a run-level `max_retries`, and jitter keeps agents from retrying in lockstep. A retry repeats a step already counted, so the step cap does not block it.
+- **Spans are written when they end.** Children land in the file before parents, and a killed run leaves children whose parent never appears. Those are reported as orphans instead of being dropped, because the runs that crashed are the ones worth reading. Tracing never breaks a run: a failing sink is logged and counted.
 - **The baseline is the building block.** The single-agent baseline is the exact loop every team member runs, so a difference between systems comes from the coordination, not from a better-tuned loop.
 
 ## Layout
 
 ```
-src/mas/        package (messages, tools/, llm/, budget, agent)
+src/mas/        package (messages, tools/, llm/, budget, retry, tracing/, agent)
+examples/       runnable offline examples
+scripts/        small benchmarks (tracing overhead)
 tests/          pytest suite, offline
 experiments/    one folder per experiment (from day 9)
 docs/           DESIGN.md (day 13)

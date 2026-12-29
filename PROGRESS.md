@@ -28,3 +28,28 @@ One entry per working day. Numbers are only ones produced by running code; anyth
 **Numbers** (2 vCPUs, Intel Xeon, Python 3.13.18, pydantic 2.14.4)
 - Test suite: 96 passed in 0.15 s. Also passes on Python 3.10.20, 3.11 and 3.12. Ruff clean.
 - No model was called today; all agent runs used the scripted model.
+
+## Day 2 (2026-12-29): tracing and retries
+
+**Built**
+- `mas.retry`: `RetryPolicy` (max attempts, base delay, multiplier, per-wait cap, `full`/`equal`/`none` jitter, Retry-After honoured) and `call_with_retries`. Only `TransientModelError` is retried; any other `ModelError` fails on the first try, and non-model exceptions (bugs) pass straight through. Giving up raises `RetryExhausted` with the attempt count, a reason (`max_attempts`, `max_delay`, `wall_time`) and the last error chained. HTTP helpers for day 3's backends: `error_from_status` (408, 425, 429, 5xx and Anthropic's 529 are transient; 400, 401, 403, 404, 409, 422 are not) and `parse_retry_after` (delta-seconds, fractional seconds, HTTP dates, garbage gives None).
+- `Budget.max_retries` and `BudgetTracker.begin_retry`: retries are charged up the tracker chain like everything else, so a team shares one retry cap. A wait that would run past the remaining wall-time budget (checked across the whole chain with the new `remaining_wall_s`) is never started.
+- `mas.tracing`: `Tracer` with nested spans (`run`, `agent`, `model_call`, `tool_call`, `custom`). Parents come from a context variable, so code never passes span objects around. Spans carry status (`ok`, `error`, `stopped` for budget stops), attributes, token usage and timestamped events. Attributes are made strict-JSON safe (pydantic models dumped, sets sorted, NaN turned into a string). `capture_content=False` drops prompts, outputs and tool arguments while keeping the structure; long strings are truncated with a marker. Sinks: `MemorySink` and `JsonlSink` (append, flush per line, thread lock). A sink that raises is logged and counted in `Tracer.dropped`; the run continues.
+- `read_trace`, `summarize`, `render_summary`, `render_tree`, and a `mas-trace` console script (`summary` with `--json`, `tree` with `--trace`). The summary gives totals (tokens, cost, retries, model latency p50/p95 by nearest rank), a per-agent table (attributing each model and tool call to its nearest enclosing agent span) and a per-tool table with error types. Orphan spans are counted and shown; spans caught in a parent cycle (only possible in a corrupt file) are still printed.
+- `ToolAgent` now traces every run and sends every model call through the retry policy. New constructor arguments: `retry`, `tracer`, and injectable `sleep` and `rng` so tests never wait.
+- `examples/traced_run.py` (two scripted agents under one run span, with a 429 and a bad tool argument) and `scripts/bench_tracing.py`. CI lint now covers `examples/` and `scripts/`.
+- 65 new tests (161 total): backoff growth and caps, jitter bounds and seeding, Retry-After beyond the cap, retry caps shared by sibling agents, wall-time budget in a parent tracker, status classification, span nesting and context restoration after exceptions, budget stops vs errors in span status, failing sinks, JSONL round trips and appends, a truncated last line vs corruption in the middle, orphans and cycles in the tree, the CLI's exit codes, and the agent's spans matching its `AgentResult` usage exactly.
+
+**Learned**
+- A test found a real bug in my first version. `begin_retry` reused `check()`, which includes the step limit. On the run's last allowed model call, the step is already counted, so `steps >= max_steps` and a 429 on that call could never be retried: the run would end as a budget stop even though nothing was spent. A retry repeats a step that was already counted, so it should be checked against every limit except steps. I split `check()` into `_check_limits(steps=...)`, and `test_last_allowed_step_can_still_be_retried` covers it at the agent level.
+- Writing spans when they end (not when they start) keeps each line complete and immutable, but it means children are written before parents, and a process killed mid-run leaves child spans whose parent never appears. I first had the tree view drop anything it couldn't reach from a root; that hides exactly the runs worth debugging, so orphans are now shown and counted, and `read_trace` skips only a half-written *last* line (what a kill leaves) while a bad line anywhere else is an error with its line number.
+- Measured tracing overhead (below): about 2.6 us per span in memory and 14.9 us per span with the JSONL sink. I haven't profiled where the JSONL cost goes; the per-line flush is the likely part. Either way, real model calls take hundreds of milliseconds, so this is far below 0.1% of a run, and I kept flush-per-line for crash safety.
+
+**Tools added**
+- No new dependencies. Standard library only for the new code: `contextvars` (span parents that follow the call stack and will also work with asyncio tasks later), `email.utils` for HTTP-date parsing, `random.Random` instances for seedable jitter.
+- A `[project.scripts]` entry, so `pip install -e .` puts `mas-trace` on the path.
+
+**Numbers** (2 vCPUs, aarch64 Cortex-A78, Python 3.13.18; a different machine from day 1)
+- Test suite: 161 passed in 0.20 s. Also passes on Python 3.10.20, 3.11.18 and 3.12.3 (run with uv). Ruff clean.
+- `python scripts/bench_tracing.py --runs 2000 --repeats 5`, scripted model, 8 spans per run, median of 5 repeats: default tracer with no sink 231.3 us/run, memory sink 252.4 us/run (+2.6 us per span), JSONL sink 350.8 us/run (+14.9 us per span). JSONL spans average 421 bytes with content capture on.
+- No real model was called today; all runs used the scripted model.
