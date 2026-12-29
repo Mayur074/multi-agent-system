@@ -7,10 +7,14 @@ from mas.errors import (
     BudgetExceeded,
     MASError,
     ModelError,
+    RetryExhausted,
     ScriptExhausted,
     ToolDefinitionError,
+    TransientModelError,
 )
 from mas.messages import Message, Role, ToolCall, Usage
+from mas.retry import RetryPolicy
+from mas.tracing import Tracer
 
 __version__ = "0.1.0"
 
@@ -24,12 +28,16 @@ __all__ = [
     "MASError",
     "Message",
     "ModelError",
+    "RetryExhausted",
+    "RetryPolicy",
     "Role",
     "ScriptExhausted",
     "StopReason",
     "ToolAgent",
     "ToolCall",
     "ToolDefinitionError",
+    "Tracer",
+    "TransientModelError",
     "Usage",
     "__version__",
 ]

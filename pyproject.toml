@@ -16,6 +16,9 @@ dependencies = ["pydantic>=2.5,<3"]
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
 
+[project.scripts]
+mas-trace = "mas.tracing.cli:main"
+
 [project.urls]
 Repository = "https://github.com/Mayur074/multi-agent-system"
 
