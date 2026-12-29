@@ -9,6 +9,10 @@ the overshoot to the prompt of that last call.
 Trackers nest: `tracker.child(Budget(...))` gives a sub-agent its own share,
 and everything it spends is also charged to the parent, so a team of agents
 can't exceed the run's total even if each stays inside its share.
+
+Retries of failed model calls have their own cap (`max_retries`). It matters
+most on the run's root tracker: during a rate-limit storm every agent in a team
+retries at once, and a per-call retry limit alone multiplies with team size.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ class Budget(BaseModel):
     max_tokens: int | None = Field(None, gt=0, description="input plus output tokens")
     max_cost_usd: float | None = Field(None, gt=0)
     max_wall_s: float | None = Field(None, gt=0)
+    max_retries: int | None = Field(None, ge=0, description="retried model calls")
 
     @classmethod
     def unlimited(cls) -> Budget:
@@ -50,6 +55,7 @@ class BudgetUsage(BaseModel):
     output_tokens: NonNegativeInt = 0
     cost_usd: NonNegativeFloat = 0.0
     elapsed_s: NonNegativeFloat = 0.0
+    retries: NonNegativeInt = 0
 
     @property
     def total_tokens(self) -> int:
@@ -73,6 +79,7 @@ class BudgetTracker:
         self._start = clock()
         self.steps = 0
         self.tool_calls = 0
+        self.retries = 0
         self.usage = Usage()
 
     def child(self, budget: Budget) -> BudgetTracker:
@@ -86,8 +93,11 @@ class BudgetTracker:
 
     def check(self) -> None:
         """Raise `BudgetExceeded` if any limit here or in a parent is already used up."""
+        self._check_limits(steps=True)
+
+    def _check_limits(self, *, steps: bool) -> None:
         b = self.budget
-        if b.max_steps is not None and self.steps >= b.max_steps:
+        if steps and b.max_steps is not None and self.steps >= b.max_steps:
             raise BudgetExceeded("steps", b.max_steps, self.steps)
         if b.max_tokens is not None and self.usage.total_tokens >= b.max_tokens:
             raise BudgetExceeded("tokens", b.max_tokens, self.usage.total_tokens)
@@ -96,7 +106,7 @@ class BudgetTracker:
         if b.max_wall_s is not None and self.elapsed_s >= b.max_wall_s:
             raise BudgetExceeded("wall_s", b.max_wall_s, self.elapsed_s)
         if self.parent is not None:
-            self.parent.check()
+            self.parent._check_limits(steps=steps)
 
     def begin_step(self) -> None:
         """Call before a model call: checks every limit, then counts the step."""
@@ -114,6 +124,18 @@ class BudgetTracker:
         self.check()
         self._add_tool_call()
 
+    def begin_retry(self) -> None:
+        """Call before retrying a failed model call: checks the retry cap and every other limit.
+
+        A retry repeats a step that was already counted (the failed attempt
+        produced nothing the agent could read), so the step limit is neither
+        charged nor checked: otherwise a rate limit on the run's last allowed
+        step could never be retried.
+        """
+        self._check_retries()
+        self._check_limits(steps=False)
+        self._add_retry()
+
     def record_usage(self, usage: Usage) -> None:
         """Charge the tokens and cost of a finished model call. Never raises."""
         self.usage = self.usage + usage
@@ -130,6 +152,16 @@ class BudgetTracker:
             t = t.parent
         return max(0, min(caps)) if caps else None
 
+    def remaining_wall_s(self) -> float | None:
+        """Seconds left before the tightest wall-time cap in the chain, or None if uncapped."""
+        left = []
+        t: BudgetTracker | None = self
+        while t is not None:
+            if t.budget.max_wall_s is not None:
+                left.append(t.budget.max_wall_s - t.elapsed_s)
+            t = t.parent
+        return max(0.0, min(left)) if left else None
+
     def snapshot(self) -> BudgetUsage:
         """Current spending of this tracker (not including siblings in the parent)."""
         return BudgetUsage(
@@ -139,6 +171,7 @@ class BudgetTracker:
             output_tokens=self.usage.output_tokens,
             cost_usd=self.usage.cost_usd,
             elapsed_s=self.elapsed_s,
+            retries=self.retries,
         )
 
     def _check_tool_calls(self) -> None:
@@ -147,6 +180,18 @@ class BudgetTracker:
             raise BudgetExceeded("tool_calls", cap, self.tool_calls)
         if self.parent is not None:
             self.parent._check_tool_calls()
+
+    def _check_retries(self) -> None:
+        cap = self.budget.max_retries
+        if cap is not None and self.retries >= cap:
+            raise BudgetExceeded("retries", cap, self.retries)
+        if self.parent is not None:
+            self.parent._check_retries()
+
+    def _add_retry(self) -> None:
+        self.retries += 1
+        if self.parent is not None:
+            self.parent._add_retry()
 
     def _add_step(self) -> None:
         self.steps += 1

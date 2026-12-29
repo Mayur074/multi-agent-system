@@ -8,6 +8,11 @@ Two families matter for control flow:
 - Everything else under `MASError` is a failure to report: a bad tool definition
   is a programming error and is raised at definition time; a model failure ends
   the run with `stop_reason="error"`.
+
+Model failures split in two. `TransientModelError` (rate limits, timeouts,
+overloaded or 5xx servers, dropped connections) is retried under a
+`RetryPolicy`; any other `ModelError` (bad request, auth, a context window
+overflow) fails the same way every time, so it is not.
 """
 
 from __future__ import annotations
@@ -41,7 +46,40 @@ class ToolDefinitionError(MASError):
 
 
 class ModelError(MASError):
-    """A chat model call failed and should not be retried."""
+    """A chat model call failed. Not retried unless it is a `TransientModelError`."""
+
+
+class TransientModelError(ModelError):
+    """A model call failed in a way that may succeed if tried again later.
+
+    `retry_after` is the server's requested wait in seconds (from a
+    `Retry-After` header), if it sent one. `status` is the HTTP status, if any.
+    """
+
+    def __init__(
+        self, message: str, *, retry_after: float | None = None, status: int | None = None
+    ) -> None:
+        self.retry_after = retry_after
+        self.status = status
+        super().__init__(message)
+
+
+class RetryExhausted(ModelError):
+    """Retrying a transient failure was given up.
+
+    `attempts` is how many calls were made, `reason` why retrying stopped
+    (`max_attempts`, `max_delay`, `wall_time`), and `last_error` the final
+    transient error (also chained as `__cause__`).
+    """
+
+    def __init__(self, attempts: int, reason: str, last_error: TransientModelError) -> None:
+        self.attempts = attempts
+        self.reason = reason
+        self.last_error = last_error
+        super().__init__(
+            f"gave up after {attempts} attempt(s) ({reason}): "
+            f"{type(last_error).__name__}: {last_error}"
+        )
 
 
 class ScriptExhausted(ModelError):
