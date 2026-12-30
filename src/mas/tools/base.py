@@ -127,6 +127,14 @@ class Tool:
         Never raises for tool-side problems; `AgentStop` is re-raised.
         """
         start = time.perf_counter()
+        if call.arguments_error is not None:
+            return self._error(
+                call,
+                "malformed_arguments",
+                f"the arguments could not be parsed ({call.arguments_error}). "
+                "Send them again as a single JSON object that matches the tool's schema.",
+                start,
+            )
         try:
             args = self.args_model.model_validate(call.arguments)
         except ValidationError as exc:

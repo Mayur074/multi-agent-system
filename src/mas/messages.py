@@ -19,6 +19,12 @@ class ToolCall(BaseModel):
 
     `id` is the provider's call id, echoed back on the tool result so the model
     can match results to calls when it asks for several at once.
+
+    Backends parse the model's argument text into `arguments`. When that text
+    needed fixing first (a code fence, a trailing comma), the fixes applied are
+    listed in `repairs`. When it could not be parsed at all, `arguments` is
+    empty and `arguments_error` says why; the tool layer then returns an error
+    result to the model instead of running the tool.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -26,6 +32,8 @@ class ToolCall(BaseModel):
     id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     arguments: dict[str, Any] = Field(default_factory=dict)
+    repairs: tuple[str, ...] = ()
+    arguments_error: str | None = None
 
 
 class Message(BaseModel):

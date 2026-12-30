@@ -308,3 +308,19 @@ def test_docstring_args_with_types_in_parens():
 def test_empty_registry_says_so():
     r = ToolRegistry().execute(tc("anything"))
     assert r.content.endswith("Available tools: (none)")
+
+
+def test_call_with_unparseable_arguments_is_reported_without_running_the_tool():
+    from mas.messages import ToolCall
+
+    ran = []
+
+    @tool
+    def noisy(x: int) -> int:
+        """Record that it ran."""
+        ran.append(x)
+        return x
+
+    r = noisy.invoke(ToolCall(id="c", name="noisy", arguments_error="the JSON object is cut off"))
+    assert (r.ok, r.error_type) == (False, "malformed_arguments")
+    assert "cut off" in r.content and "Send them again" in r.content and ran == []

@@ -197,10 +197,7 @@ class ToolAgent:
             span.set(
                 finish_reason=response.finish_reason,
                 output=tr.content(response.message.content),
-                tool_calls=[
-                    {"id": c.id, "name": c.name, "arguments": tr.content(c.arguments)}
-                    for c in response.message.tool_calls
-                ],
+                tool_calls=[_traced_call(c, tr) for c in response.message.tool_calls],
             )
             return response
 
@@ -228,3 +225,13 @@ class ToolAgent:
         if remaining is None or remaining >= self.params.max_tokens:
             return self.params
         return self.params.model_copy(update={"max_tokens": max(1, remaining)})
+
+
+def _traced_call(c: ToolCall, tr: Tracer) -> dict[str, object]:
+    # Repair details only when there are some, so ordinary traces stay small.
+    out: dict[str, object] = {"id": c.id, "name": c.name, "arguments": tr.content(c.arguments)}
+    if c.repairs:
+        out["repairs"] = list(c.repairs)
+    if c.arguments_error is not None:
+        out["arguments_error"] = c.arguments_error
+    return out
