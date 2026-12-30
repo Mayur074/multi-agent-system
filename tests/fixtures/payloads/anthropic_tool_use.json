@@ -1,0 +1,14 @@
+{
+  "id": "msg_fixture_001",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-haiku-fixture",
+  "content": [
+    {"type": "text", "text": "I'll add those two numbers."},
+    {"type": "tool_use", "id": "toolu_01A", "name": "add", "input": {"a": 2, "b": 3}},
+    {"type": "tool_use", "id": "toolu_01B", "name": "add", "input": {"a": 7, "b": 8}}
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {"input_tokens": 312, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 100, "output_tokens": 77}
+}

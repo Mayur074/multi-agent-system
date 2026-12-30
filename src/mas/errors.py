@@ -49,6 +49,10 @@ class ModelError(MASError):
     """A chat model call failed. Not retried unless it is a `TransientModelError`."""
 
 
+class ContextWindowExceeded(ModelError):
+    """The request was longer than the model's context window. Retrying can't help."""
+
+
 class TransientModelError(ModelError):
     """A model call failed in a way that may succeed if tried again later.
 

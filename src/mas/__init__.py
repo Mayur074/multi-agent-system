@@ -5,6 +5,7 @@ from mas.budget import Budget, BudgetTracker, BudgetUsage
 from mas.errors import (
     AgentStop,
     BudgetExceeded,
+    ContextWindowExceeded,
     MASError,
     ModelError,
     RetryExhausted,
@@ -25,6 +26,7 @@ __all__ = [
     "BudgetExceeded",
     "BudgetTracker",
     "BudgetUsage",
+    "ContextWindowExceeded",
     "MASError",
     "Message",
     "ModelError",

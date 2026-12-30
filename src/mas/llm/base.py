@@ -52,6 +52,8 @@ class ChatResponse(BaseModel):
     usage: Usage = Usage()
     finish_reason: FinishReason | None = None
     model: str = ""
+    # True when the response came from a `CachedChatModel` instead of the backend.
+    cached: bool = False
 
     def model_post_init(self, __context: Any) -> None:
         if self.message.role != "assistant":
@@ -68,6 +70,11 @@ class ChatModel(ABC):
     """
 
     name: str = "model"
+
+    @property
+    def cache_identity(self) -> str:
+        """What a response cache keys this model by. HTTP backends add their endpoint."""
+        return self.name
 
     @abstractmethod
     def chat(

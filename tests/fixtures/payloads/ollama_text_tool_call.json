@@ -1,0 +1,18 @@
+{
+  "id": "chatcmpl-fixture-ollama-001",
+  "object": "chat.completion",
+  "created": 1767000004,
+  "model": "qwen2.5:7b",
+  "system_fingerprint": "fp_ollama",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "I'll compute this.\n<tool_call>\n{\"name\": \"add\", \"arguments\": {\"a\": 19, \"b\": 23}}\n</tool_call>"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {"prompt_tokens": 150, "completion_tokens": 28, "total_tokens": 178}
+}

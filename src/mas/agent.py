@@ -196,6 +196,7 @@ class ToolAgent:
             span.add_usage(response.usage)
             span.set(
                 finish_reason=response.finish_reason,
+                cached=response.cached,
                 output=tr.content(response.message.content),
                 tool_calls=[_traced_call(c, tr) for c in response.message.tool_calls],
             )

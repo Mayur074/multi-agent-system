@@ -1,0 +1,22 @@
+{
+  "id": "chatcmpl-fixture-vllm-001",
+  "object": "chat.completion",
+  "created": 1767000002,
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {"id": "chatcmpl-tool-1", "type": "function", "function": {"name": "search", "arguments": "```json\n{\"query\": \"Eiffel Tower height\", \"k\": 3,}\n```"}},
+          {"id": "chatcmpl-tool-2", "type": "function", "function": {"name": "lookup", "arguments": "{\"exact\": True, \"page\": None}"}},
+          {"id": "chatcmpl-tool-3", "type": "function", "function": {"name": "search", "arguments": "{\"query\": \"Eiffel Tower architect\", \"k\": "}}
+        ]
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {"prompt_tokens": 410, "completion_tokens": 64, "total_tokens": 474}
+}

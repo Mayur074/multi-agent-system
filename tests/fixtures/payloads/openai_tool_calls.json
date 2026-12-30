@@ -1,0 +1,24 @@
+{
+  "id": "chatcmpl-fixture-001",
+  "object": "chat.completion",
+  "created": 1767000000,
+  "model": "gpt-4o-mini-2024-07-18",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {"id": "call_abc123", "type": "function", "function": {"name": "add", "arguments": "{\"a\": 2, \"b\": 3}"}},
+          {"id": "call_def456", "type": "function", "function": {"name": "add", "arguments": "{\"a\": 10, \"b\": -4}"}}
+        ],
+        "refusal": null
+      },
+      "logprobs": null,
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {"prompt_tokens": 82, "completion_tokens": 41, "total_tokens": 123},
+  "system_fingerprint": "fp_fixture"
+}

@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-fixture-vllm-002",
+  "object": "chat.completion",
+  "created": 1767000003,
+  "model": "Qwen/Qwen2.5-3B-Instruct",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {"id": "", "type": "function", "function": {"name": "add", "arguments": "{\"a\": 1, \"b\": 2}"}},
+          {"type": "function", "function": {"name": "add", "arguments": "{\"a\": 3, \"b\": 4}"}}
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {"prompt_tokens": 95, "completion_tokens": 30, "total_tokens": 125}
+}
