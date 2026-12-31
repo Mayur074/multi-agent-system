@@ -4,7 +4,7 @@
 
 A multi-agent LLM system built from small typed parts (planner, tool-using researcher, coder/analyst, critic/verifier) and an honest test of whether it is worth it: the same model and tools, run as one agent, as a team, and as a team with a critic, on public benchmarks with checkable answers, scored with [llm-eval-harness](https://github.com/Mayur074/llm-eval-harness).
 
-Status: day 3 of 14 (see [ROADMAP.md](ROADMAP.md) and [PROGRESS.md](PROGRESS.md)). Done: messages, typed tools, the chat model interface, budgets, the single tool-loop agent, span tracing to JSONL with a summary CLI, retries for transient model errors, real backends (OpenAI-compatible servers including vLLM and Ollama, and Anthropic) with repair of malformed tool-call arguments, and a disk cache for replaying runs. No experiment has been run yet, so there are no results below.
+Status: day 4 of 14 (see [ROADMAP.md](ROADMAP.md) and [PROGRESS.md](PROGRESS.md)). Done: messages, typed tools, the chat model interface, budgets, the single tool-loop agent, span tracing to JSONL with a summary CLI, retries for transient model errors, real backends (OpenAI-compatible servers including vLLM and Ollama, and Anthropic) with repair of malformed tool-call arguments, a disk cache for replaying runs, and the benchmark tools (BM25 search and read over per-question passages, an exact calculator, a sandboxed Python runner). No experiment has been run yet, so there are no results below.
 
 ## The problem
 
@@ -21,8 +21,8 @@ flowchart LR
     Q[question] --> O[orchestrator]
     O --> P[planner<br/>day 6]
     P -->|typed plan| O
-    O --> R[researcher<br/>search, read]
-    O --> C[coder / analyst<br/>python sandbox]
+    O --> R[researcher<br/>BM25 search, read]
+    O --> C[coder / analyst<br/>calculator, python sandbox]
     R --> S[(shared state<br/>day 5)]
     C --> S
     S --> V[critic / verifier<br/>day 7]
@@ -55,6 +55,9 @@ Every role is a `ToolAgent` with its own system prompt, tool subset and budget s
 | `mas.agent` | `ToolAgent`: the model, tools, repeat loop. Returns an `AgentResult` with the answer, stop reason (`final_answer`, `budget`, `error`), full transcript, tool results and usage. Every run is traced and every model call goes through the retry policy. |
 | `mas.retry` | `RetryPolicy` (capped exponential backoff, full or equal jitter, Retry-After honoured) and `call_with_retries`. Only `TransientModelError` is retried; each retry is charged to the run budget's `max_retries`, and a wait that would overrun the wall-time budget is not started. `error_from_status` and `parse_retry_after` for the HTTP backends. |
 | `mas.tracing` | `Tracer` opens nested spans (`run`, `agent`, `model_call`, `tool_call`) found through a context variable, with usage, attributes and events (retries). Sinks: in-memory and JSONL. `read_trace`, `summarize`, `render_tree`, and the `mas-trace` CLI. Prompt and output capture can be turned off or truncated. |
+| `mas.tools.corpus` | `Corpus`: Okapi BM25 (Lucene IDF, k1 = 1.2, b = 0.75) over title plus text of a small passage set, with deterministic tie-breaking and the best-matching sentence as a snippet. `corpus_tools(corpus)` builds a `search` and a `read` tool for one question's corpus; `read` takes an id or a title, numbers the sentences (so they line up with HotpotQA's supporting-fact indices) and suggests close matches for a wrong name. |
+| `mas.tools.calculator` | `calculator`: arithmetic parsed with `ast` and evaluated on `Fraction`s, so `0.1 + 0.2` is `0.3` and `7 / 3 * 3` is `7`; irrational results are floats marked approximate. Guards against `9**9**9`-style inputs, and errors that say what to send instead (`^`, `1,200`, `x`). |
+| `mas.tools.sandbox` | `PythonSandbox` and `python_tool`: model-written code in a fresh `python -s -B` per call, in a temporary work directory, with a fixed environment (no inherited keys or proxies, `PYTHONHASHSEED=0`), address-space, CPU, file-size and wall-clock limits, and an audit hook that refuses sockets, new processes, signals, ctypes and writes outside the work directory. Results are typed (`ok`, `error`, `timeout`, `memory`, `output_limit`, `blocked`, `crashed`) and become `python_<status>` tool errors. |
 
 ## Quick start
 
@@ -62,7 +65,7 @@ Every role is a `ToolAgent` with its own system prompt, tool subset and budget s
 git clone https://github.com/Mayur074/multi-agent-system && cd multi-agent-system
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-pytest          # 273 tests, offline, about a second
+pytest          # 434 tests, offline, about 6 seconds (the sandbox tests start real interpreters)
 ruff check src tests
 ```
 
@@ -134,6 +137,25 @@ python scripts/smoke_backend.py --model ollama:qwen2.5:7b --record recordings/ol
 
 It runs four arithmetic tasks with two tools, prints what each run did (including repaired or rejected tool calls), and with `--record` saves every HTTP exchange with credentials removed. No live model has been run from this repo yet: the backend tests use hand-written payloads that follow the providers' documented formats (see `tests/fixtures/payloads/README.md`), plus a real HTTP server on 127.0.0.1 for the transport.
 
+### Benchmark tools
+
+```python
+from mas.tools import (
+    Corpus, Passage, PythonSandbox, ToolRegistry, calculator, corpus_tools, python_tool,
+)
+
+text = "Kettle Bay is a town. Its lighthouse was built in 1874."
+corpus = Corpus([Passage(id="p0", title="Kettle Bay", text=text)])
+tools = ToolRegistry([*corpus_tools(corpus), calculator, python_tool(PythonSandbox())])
+print(tools.get("search")(query="lighthouse built"))
+# 1. [p0] Kettle Bay (score 0.58)
+#    Its lighthouse was built in 1874.
+print(tools.get("calculator")(expression="0.1 + 0.2"))   # 0.3
+print(tools.get("python")(code="sum(range(1, 101))"))    # stdout:\n5050
+```
+
+`python scripts/bench_tools.py` times them. On a 2 vCPU Intel Xeon @ 2.60 GHz with Python 3.13: a sandbox call that prints one number takes 30 ms (median of 30), one that imports numpy 91 ms; BM25 indexes a 10-passage corpus in 0.3 ms and answers a query in 0.07 ms; a calculator call takes 0.02 ms. Model calls take hundreds of milliseconds, so none of these matter for the experiments' latency.
+
 ## Results
 
 None yet. The experiments (single vs multi-agent vs multi-agent with critic on GSM8K and HotpotQA; critic value; budget sensitivity) are planned for days 9 to 12. Every number that appears here will come from a real run, with the commands to reproduce it.
@@ -148,6 +170,9 @@ None yet. The experiments (single vs multi-agent vs multi-agent with critic on G
 - **Repair syntax, never content.** Small models' tool-call JSON is often broken in boring ways (a code fence, a trailing comma, `True` instead of `true`), and fixing those is safe. A cut-off argument string is different: closing the braces would invent the end of the input, so it goes back to the model as an error and it resends. Every repair is recorded on the call, so the failure-mode analysis can count them per model.
 - **No HTTP client dependency.** Backends speak JSON over a three-method `Transport` interface with a standard-library implementation. pydantic stays the only runtime dependency, and tests replay payloads without mocking a library's internals.
 - **Cache for reproducibility, not just speed.** Greedy decoding on a GPU server is not bit-exact across runs (batching changes the float sums), so the cache is what makes an experiment replayable. Hits return the original token usage, so a replayed run stops at the same budget limit as the live one and reports the cost of producing the answers.
+- **The sandbox contains accidents, not attackers.** The code it runs is written by the model under test, so the realistic failures are infinite loops, huge allocations, output floods and file operations on the wrong path. Those are handled by resource limits, a wall-clock kill of the whole process group, and a PEP 578 audit hook. The hook is not a security boundary (C extensions can go around it, and reads are allowed so imports work); untrusted users would need a container or a microVM on top. Each call is a fresh process with no state, which keeps runs reproducible at the cost of the model resending setup code.
+- **Exact arithmetic for the calculator.** GSM8K answers are integers, and float error shows up in final answers (`0.1 * 3` is `0.30000000000000004`). Evaluating on `Fraction`s removes that class of error; anything irrational is a float and labeled approximate, so the model knows which results to round.
+- **BM25 with Lucene's IDF, written out.** Ten passages per question is far too small for the classic Robertson IDF, which goes negative for a word in six or more of them and then penalises passages for matching the query. The implementation is 60 lines and its scores match bm25s's `lucene` variant (checked on 200 random corpora, see PROGRESS.md), so there was no reason to add a dependency.
 - **The baseline is the building block.** The single-agent baseline is the exact loop every team member runs, so a difference between systems comes from the coordination, not from a better-tuned loop.
 
 ## Layout

@@ -17,3 +17,23 @@ def test_readme_example_runs_and_matches_comment():
     with contextlib.redirect_stdout(out):
         exec(compile(code, "README.md", "exec"), {"__name__": "readme"})
     assert out.getvalue().strip() == expected
+
+
+def test_readme_benchmark_tools_example():
+    blocks = re.findall(r"```python\n(.*?)```", README.read_text(), flags=re.S)
+    (code,) = [b for b in blocks if "corpus_tools" in b]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        exec(compile(code, "README.md", "exec"), {"__name__": "readme"})
+    lines = out.getvalue().splitlines()
+    assert lines == [
+        "1. [p0] Kettle Bay (score 0.58)",
+        "   Its lighthouse was built in 1874.",
+        "0.3",
+        "stdout:",
+        "5050",
+    ]
+    # The comments in the README show the same output.
+    for line in lines[:3]:
+        assert f"# {line}" in code
+    assert "# stdout:\\n5050" in code
