@@ -11,6 +11,7 @@ from mas.errors import (
     RetryExhausted,
     ScriptExhausted,
     ToolDefinitionError,
+    ToolError,
     TransientModelError,
 )
 from mas.messages import Message, Role, ToolCall, Usage
@@ -38,6 +39,7 @@ __all__ = [
     "ToolAgent",
     "ToolCall",
     "ToolDefinitionError",
+    "ToolError",
     "Tracer",
     "TransientModelError",
     "Usage",

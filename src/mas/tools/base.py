@@ -22,7 +22,7 @@ from typing import Any, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
-from mas.errors import AgentStop, ToolDefinitionError
+from mas.errors import AgentStop, ToolDefinitionError, ToolError
 from mas.messages import Message, ToolCall
 
 logger = logging.getLogger(__name__)
@@ -143,6 +143,8 @@ class Tool:
             output = self.fn(**_as_kwargs(args))
         except AgentStop:
             raise
+        except ToolError as exc:  # the tool chose the error type itself
+            return self._error(call, exc.error_type, str(exc), start)
         except Exception as exc:  # a tool bug or bad input: report it to the model
             logger.warning("tool %s raised %s: %s", self.name, type(exc).__name__, exc)
             return self._error(call, "tool_exception", f"{type(exc).__name__}: {exc}", start)

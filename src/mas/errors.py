@@ -17,6 +17,8 @@ overflow) fails the same way every time, so it is not.
 
 from __future__ import annotations
 
+import re
+
 
 class MASError(Exception):
     """Base class for every error this package raises on purpose."""
@@ -43,6 +45,22 @@ class BudgetExceeded(AgentStop):
 
 class ToolDefinitionError(MASError):
     """A tool was defined in a way that can't be exposed to a model."""
+
+
+class ToolError(MASError):
+    """Raised inside a tool to fail the call with a specific, machine-readable error type.
+
+    The message goes to the model as the tool result; `error_type` (snake_case,
+    e.g. ``"not_found"`` or ``"python_timeout"``) goes into the `ToolResult` and
+    the trace, so failure analysis can count failures by kind. Any other
+    exception a tool raises is reported as ``"tool_exception"``.
+    """
+
+    def __init__(self, error_type: str, message: str) -> None:
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", error_type):
+            raise ValueError(f"error_type must be snake_case, got {error_type!r}")
+        self.error_type = error_type
+        super().__init__(message)
 
 
 class ModelError(MASError):
