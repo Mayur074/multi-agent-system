@@ -93,6 +93,14 @@ class TraceSummary(BaseModel):
     model_p95_s: float
     tool_calls: int
     tool_errors: int
+    state_writes: int = Field(0, description="accepted blackboard writes")
+    state_rejections: dict[str, int] = Field(
+        default_factory=dict, description="refused blackboard writes by code"
+    )
+    messages: int = Field(0, description="messages delivered on the bus")
+    message_rejections: dict[str, int] = Field(
+        default_factory=dict, description="refused bus messages by code"
+    )
     agents: tuple[AgentStats, ...]
     tools: tuple[ToolStats, ...]
 
@@ -137,7 +145,18 @@ def summarize(spans: Iterable[Span]) -> TraceSummary:
     totals: Counter[str] = Counter()
     cost = 0.0
 
+    refused: dict[str, Counter[str]] = {
+        "state_write_rejected": Counter(),
+        "message_rejected": Counter(),
+    }
     for s in spans:
+        for e in s.events:
+            if e.name == "state_write":
+                totals["state_writes"] += 1
+            elif e.name == "message":
+                totals["messages"] += 1
+            elif e.name in refused:
+                refused[e.name][str(e.attributes.get("code", "unknown"))] += 1
         if s.kind == "agent":
             agent_rows[s.name]["runs"] += 1
             agent_stops[s.name][str(s.attributes.get("stop_reason", s.status))] += 1
@@ -211,6 +230,10 @@ def summarize(spans: Iterable[Span]) -> TraceSummary:
         model_p95_s=percentile(model_durations, 95),
         tool_calls=totals["tool_calls"],
         tool_errors=totals["tool_errors"],
+        state_writes=totals["state_writes"],
+        state_rejections=dict(sorted(refused["state_write_rejected"].items())),
+        messages=totals["messages"],
+        message_rejections=dict(sorted(refused["message_rejected"].items())),
         agents=agents,
         tools=tools,
     )
@@ -226,6 +249,11 @@ def render_summary(summary: TraceSummary) -> str:
         f"tokens in {s.input_tokens}  out {s.output_tokens}  cost ${s.cost_usd:.6f}",
         f"tool calls {s.tool_calls}  errors {s.tool_errors}",
     ]
+    if s.state_writes or s.state_rejections or s.messages or s.message_rejections:
+        out.append(
+            f"state writes {s.state_writes}  refused {_counts(s.state_rejections)}  "
+            f"messages {s.messages}  refused {_counts(s.message_rejections)}"
+        )
     if s.agents:
         out += ["", _table(
             ["agent", "runs", "model", "tools", "tool_err", "retries", "tok_in", "tok_out",
@@ -286,6 +314,13 @@ def render_tree(spans: Iterable[Span], trace_id: str | None = None) -> str:
             lines.append(f"(unreachable from any root: {span.span_id})")
             walk(span, 1, seen)
     return "\n".join(lines)
+
+
+def _counts(counts: dict[str, int]) -> str:
+    total = sum(counts.values())
+    if not total:
+        return "0"
+    return f"{total} (" + ", ".join(f"{k}={v}" for k, v in counts.items()) + ")"
 
 
 def _table(header: list[str], rows: list[list[object]]) -> str:

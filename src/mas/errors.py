@@ -63,6 +63,37 @@ class ToolError(MASError):
         super().__init__(message)
 
 
+class ConfigError(MASError, ValueError):
+    """A team, role or policy configuration doesn't fit together (e.g. a role names a
+    tool that isn't registered). Raised at setup, before any model call."""
+
+
+class CoordinationError(MASError):
+    """A shared-state write or a bus message was refused.
+
+    `code` is a snake_case reason (``"permission_denied"``, ``"invalid_value"``,
+    ``"unknown_recipient"``, ...). Tools that wrap the blackboard or the bus turn
+    it into a `ToolError` with the same code, so the model sees why and the
+    failure tagger can count it.
+    """
+
+    def __init__(self, code: str, message: str) -> None:
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code):
+            raise ValueError(f"code must be snake_case, got {code!r}")
+        self.code = code
+        super().__init__(message)
+
+
+class StateWriteError(CoordinationError):
+    """A blackboard write was refused: unknown field, no permission, wrong mode,
+    write-once field already set, invalid value, or a stale expected version."""
+
+
+class RoutingError(CoordinationError):
+    """A bus message was refused: unknown sender or recipient, route not allowed,
+    self-addressed, too long, or a reply to a message the sender never received."""
+
+
 class ModelError(MASError):
     """A chat model call failed. Not retried unless it is a `TransientModelError`."""
 
