@@ -4,7 +4,7 @@
 
 A multi-agent LLM system built from small typed parts (planner, tool-using researcher, coder/analyst, critic/verifier) and an honest test of whether it is worth it: the same model and tools, run as one agent, as a team, and as a team with a critic, on public benchmarks with checkable answers, scored with [llm-eval-harness](https://github.com/Mayur074/llm-eval-harness).
 
-Status: day 4 of 14 (see [ROADMAP.md](ROADMAP.md) and [PROGRESS.md](PROGRESS.md)). Done: messages, typed tools, the chat model interface, budgets, the single tool-loop agent, span tracing to JSONL with a summary CLI, retries for transient model errors, real backends (OpenAI-compatible servers including vLLM and Ollama, and Anthropic) with repair of malformed tool-call arguments, a disk cache for replaying runs, and the benchmark tools (BM25 search and read over per-question passages, an exact calculator, a sandboxed Python runner). No experiment has been run yet, so there are no results below.
+Status: day 5 of 14 (see [ROADMAP.md](ROADMAP.md) and [PROGRESS.md](PROGRESS.md)). Done: messages, typed tools, the chat model interface, budgets, the single tool-loop agent, span tracing to JSONL with a summary CLI, retries for transient model errors, real backends (OpenAI-compatible servers including vLLM and Ollama, and Anthropic) with repair of malformed tool-call arguments, a disk cache for replaying runs, the benchmark tools (BM25 search and read over per-question passages, an exact calculator, a sandboxed Python runner), and the coordination layer (a typed blackboard with per-role write rules and a hash-chained event log, a routed message bus, and roles as JSON-serialisable configs with budget shares). No experiment has been run yet, so there are no results below.
 
 ## The problem
 
@@ -23,8 +23,10 @@ flowchart LR
     P -->|typed plan| O
     O --> R[researcher<br/>BM25 search, read]
     O --> C[coder / analyst<br/>calculator, python sandbox]
-    R --> S[(shared state<br/>day 5)]
+    R --> S[(blackboard<br/>typed state, write rules,<br/>event log)]
     C --> S
+    O <-.->|message bus<br/>routed| R
+    O <-.-> C
     S --> V[critic / verifier<br/>day 7]
     V -->|accept| A[answer]
     V -->|revise| O
@@ -39,7 +41,7 @@ flowchart LR
     M --> CC[CachedChatModel<br/>disk cache] --> BK[OpenAI-compatible / Anthropic<br/>argument repair] --> HT[Transport<br/>urllib, fake, recording]
 ```
 
-Every role is a `ToolAgent` with its own system prompt, tool subset and budget share; the budget tracker is shared, so the team can't spend more than the run's total.
+Every role is a `ToolAgent` built from a `RoleConfig` (system prompt, tool subset, budget share); the budget tracker is shared, so the team can't spend more than the run's total. Agents change the blackboard only through write tools generated from the fields they are allowed to write, and talk through a bus whose routes limit who may message whom.
 
 ## What exists today
 
@@ -58,6 +60,9 @@ Every role is a `ToolAgent` with its own system prompt, tool subset and budget s
 | `mas.tools.corpus` | `Corpus`: Okapi BM25 (Lucene IDF, k1 = 1.2, b = 0.75) over title plus text of a small passage set, with deterministic tie-breaking and the best-matching sentence as a snippet. `corpus_tools(corpus)` builds a `search` and a `read` tool for one question's corpus; `read` takes an id or a title, numbers the sentences (so they line up with HotpotQA's supporting-fact indices) and suggests close matches for a wrong name. |
 | `mas.tools.calculator` | `calculator`: arithmetic parsed with `ast` and evaluated on `Fraction`s, so `0.1 + 0.2` is `0.3` and `7 / 3 * 3` is `7`; irrational results are floats marked approximate. Guards against `9**9**9`-style inputs, and errors that say what to send instead (`^`, `1,200`, `x`). |
 | `mas.tools.sandbox` | `PythonSandbox` and `python_tool`: model-written code in a fresh `python -s -B` per call, in a temporary work directory, with a fixed environment (no inherited keys or proxies, `PYTHONHASHSEED=0`), address-space, CPU, file-size and wall-clock limits, and an audit hook that refuses sockets, new processes, signals, ctypes and writes outside the work directory. Results are typed (`ok`, `error`, `timeout`, `memory`, `output_limit`, `blocked`, `crashed`) and become `python_<status>` tool errors. |
+| `mas.blackboard` | `Blackboard`: a frozen pydantic state changed only by `set`/`append` writes. A `WritePolicy` says who may write each field and how (set, append-only, write-once). Each write rebuilds and validates the whole state, so cross-field rules hold after every write. Accepted writes go into an append-only log of `StateEvent`s chained by SHA-256 from the initial state; `verify()` and `replay()` detect edited, dropped or reordered events and rebuild the state, re-checking every rule. Refused writes raise `StateWriteError` with a code and are kept for failure analysis. `blackboard_tools(board, role)` gives an agent `read_state` plus one typed write tool per field it may write. Thread-safe, with optional optimistic concurrency (`expected_version`). |
+| `mas.bus` | `MessageBus`: addressed messages with sequence numbers, per-participant read cursors, broadcasts, reply threads, and routes limiting who may message whom. Overlong or empty messages, unknown recipients, forbidden routes and replies to messages never received are refused with a `RoutingError` code. `bus_tools(bus, role)` gives `read_messages` and a `send_message` whose `to` is an enum of allowed recipients. |
+| `mas.roles`, `mas.team` | `RoleConfig` and `TeamConfig`: roles as validated data (prompt, tool names, budget share, decoding overrides) that round-trip through JSON. `TeamConfig.check()` cross-checks a team against the tool registry and write policy before any model call. `share_budget` splits each cap of a run budget; `build_agent` makes the `ToolAgent`. `mas.team` has the benchmark team's `TaskState` (question, plan, evidence, draft, critique, verdict, final answer), its write policy, and the default planner, researcher, coder and critic. |
 
 ## Quick start
 
@@ -65,7 +70,7 @@ Every role is a `ToolAgent` with its own system prompt, tool subset and budget s
 git clone https://github.com/Mayur074/multi-agent-system && cd multi-agent-system
 python -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"
-pytest          # 434 tests, offline, about 6 seconds (the sandbox tests start real interpreters)
+pytest          # 623 tests, offline, about 5 seconds (the sandbox tests start real interpreters)
 ruff check src tests
 ```
 
@@ -156,6 +161,28 @@ print(tools.get("python")(code="sum(range(1, 101))"))    # stdout:\n5050
 
 `python scripts/bench_tools.py` times them. On a 2 vCPU Intel Xeon @ 2.60 GHz with Python 3.13: a sandbox call that prints one number takes 30 ms (median of 30), one that imports numpy 91 ms; BM25 indexes a 10-passage corpus in 0.3 ms and answers a query in 0.07 ms; a calculator call takes 0.02 ms. Model calls take hundreds of milliseconds, so none of these matter for the experiments' latency.
 
+### Shared state and messages
+
+```python
+from mas import StateWriteError, blackboard_tools
+from mas.team import default_team, new_board
+
+board = new_board("When was the Kettle Bay lighthouse built?")
+board.append("researcher", "evidence", {"source": "Kettle Bay", "quote": "Built in 1874."})
+board.set("researcher", "draft_answer", "1874")
+try:
+    board.set("researcher", "verdict", "accept")          # only the critic may judge
+except StateWriteError as e:
+    print(e.code)                                         # permission_denied
+print([t.name for t in blackboard_tools(board, "critic")])
+# ['read_state', 'set_critique', 'set_verdict']
+print(default_team().bus().recipients_of("critic"))      # ['orchestrator']
+```
+
+`python examples/team_blackboard.py traces/team.jsonl` runs all four default roles (scripted) on one board and bus, snapshots the state into the trace after each role, and replays the event log at the end. `mas-trace summary` then also reports state writes, messages and refusals by code.
+
+`python scripts/bench_coordination.py` measures the layer. On a 2 vCPU Intel Xeon @ 2.10 GHz with Python 3.13 (median of 7 runs of 200): a blackboard set takes about 13 us, an append 14 us on an empty list and 28 us with 500 items (every write revalidates the whole state, so cost grows with state size); replaying 1,000 events takes 17 to 24 ms; a bus send plus receive about 5 us. The cost that matters is elsewhere: the coordination tools add 1,683 to 2,666 characters of JSON schema to each role's request (the researcher's own search and read tools are 974), and that is paid on every model call.
+
 ## Results
 
 None yet. The experiments (single vs multi-agent vs multi-agent with critic on GSM8K and HotpotQA; critic value; budget sensitivity) are planned for days 9 to 12. Every number that appears here will come from a real run, with the commands to reproduce it.
@@ -173,14 +200,19 @@ None yet. The experiments (single vs multi-agent vs multi-agent with critic on G
 - **The sandbox contains accidents, not attackers.** The code it runs is written by the model under test, so the realistic failures are infinite loops, huge allocations, output floods and file operations on the wrong path. Those are handled by resource limits, a wall-clock kill of the whole process group, and a PEP 578 audit hook. The hook is not a security boundary (C extensions can go around it, and reads are allowed so imports work); untrusted users would need a container or a microVM on top. Each call is a fresh process with no state, which keeps runs reproducible at the cost of the model resending setup code.
 - **Exact arithmetic for the calculator.** GSM8K answers are integers, and float error shows up in final answers (`0.1 * 3` is `0.30000000000000004`). Evaluating on `Fraction`s removes that class of error; anything irrational is a float and labeled approximate, so the model knows which results to round.
 - **BM25 with Lucene's IDF, written out.** Ten passages per question is far too small for the classic Robertson IDF, which goes negative for a word in six or more of them and then penalises passages for matching the query. The implementation is 60 lines and its scores match bm25s's `lucene` variant (checked on 200 random corpora, see PROGRESS.md), so there was no reason to add a dependency.
+- **State changes are writes, not mutations.** Agents can't edit the shared state; they call typed write tools, and the board checks the author's permission, the write mode and the whole state model before accepting. Only the critic can record a verdict, evidence is append-only, and the final answer is written once, by code. Permission is enforced twice: an agent only gets tools for fields it may write (so a wrong write is an `unknown_tool` error), and the board refuses it anyway if code tries.
+- **An event log, hash-chained from the initial state.** The log is what the failure analysis reads (who wrote what, in which order, what was refused), and replay rebuilds any intermediate state. The chain starts from a hash of the initial state, so a log replayed against the wrong question fails at event 1. It detects accidents and bugs, not a deliberate forger, who could recompute every hash.
+- **State and messages are separate.** The blackboard records what the team knows (evidence, drafts, verdicts); the bus carries requests between agents. Mixing them would fill the state with chatter and make "what did the team know when it answered" hard to read off.
+- **Roles are data.** A role is a prompt, tool names and a budget share, validated and saved as JSON with each experiment, so the single-agent baseline and the team are built from the same parts and the exact configuration is on record. `TeamConfig.check()` catches a misspelled tool name at setup instead of as an error on every question.
 - **The baseline is the building block.** The single-agent baseline is the exact loop every team member runs, so a difference between systems comes from the coordination, not from a better-tuned loop.
 
 ## Layout
 
 ```
-src/mas/        package (messages, tools/, llm/ with backends, repair and cache, budget, retry, tracing/, agent)
+src/mas/        package (messages, tools/, llm/ with backends, repair and cache, budget, retry, tracing/,
+                agent, blackboard, bus, roles, team)
 examples/       runnable offline examples
-scripts/        smoke test for live backends, small benchmarks (tracing and cache overhead)
+scripts/        smoke test for live backends, small benchmarks (tracing, cache, tools, coordination)
 tests/          pytest suite, offline
 experiments/    one folder per experiment (from day 9)
 docs/           DESIGN.md (day 13)

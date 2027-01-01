@@ -44,3 +44,42 @@ def test_bench_cache_script_runs(capsys, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["bench_cache.py", "--calls", "2", "--repeats", "1"])
     runpy.run_path(str(ROOT / "scripts" / "bench_cache.py"), run_name="__main__")
     assert len(capsys.readouterr().out.splitlines()) == 5
+
+
+def test_team_blackboard_example(tmp_path, capsys):
+    from mas.tracing import render_summary
+
+    mod = runpy.run_path(str(ROOT / "examples" / "team_blackboard.py"))
+    path = tmp_path / "team.jsonl"
+    board = mod["main"](str(path))
+    out = capsys.readouterr().out.splitlines()
+    assert out[-1] == "final answer: 47  (state version 7)"
+    assert board.state.verdict == "accept"
+    assert [r.code for r in board.rejections] == ["invalid_value"]
+    spans = read_trace(path)
+    s = summarize(spans)
+    assert (s.traces, s.orphans, s.state_writes, s.messages) == (1, 0, 7, 5)
+    assert s.state_rejections == {"invalid_value": 1}
+    assert s.message_rejections == {}
+    assert "state writes 7  refused 1 (invalid_value=1)  messages 5  refused 0" in render_summary(s)
+    snaps = [sp for sp in spans if sp.name.startswith("state:")]
+    assert [sp.name for sp in snaps] == [
+        "state:start",
+        "state:after_planner",
+        "state:after_researcher",
+        "state:after_coder",
+        "state:after_critic",
+        "state:final",
+    ]
+    assert [sp.attributes["version"] for sp in snaps] == [0, 1, 3, 5, 6, 7]
+    assert snaps[-1].attributes["state"]["final_answer"] == "47"
+
+
+def test_bench_coordination_script_runs(capsys, monkeypatch):
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["bench_coordination.py", "--writes", "2", "--repeats", "1"])
+    runpy.run_path(str(ROOT / "scripts" / "bench_coordination.py"), run_name="__main__")
+    out = capsys.readouterr().out
+    assert "replay 1000 events" in out
+    assert out.strip().splitlines()[-1].startswith("critic")

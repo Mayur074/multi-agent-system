@@ -37,3 +37,19 @@ def test_readme_benchmark_tools_example():
     for line in lines[:3]:
         assert f"# {line}" in code
     assert "# stdout:\\n5050" in code
+
+
+def test_readme_shared_state_example():
+    blocks = re.findall(r"```python\n(.*?)```", README.read_text(), flags=re.S)
+    (code,) = [b for b in blocks if "new_board" in b]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        exec(compile(code, "README.md", "exec"), {"__name__": "readme"})
+    lines = out.getvalue().splitlines()
+    assert lines == [
+        "permission_denied",
+        "['read_state', 'set_critique', 'set_verdict']",
+        "['orchestrator']",
+    ]
+    for line in lines:
+        assert f"# {line}" in code
