@@ -4,7 +4,7 @@
 
 A multi-agent LLM system built from small typed parts (planner, tool-using researcher, coder/analyst, critic/verifier) and an honest test of whether it is worth it: the same model and tools, run as one agent, as a team, and as a team with a critic, on public benchmarks with checkable answers, scored with [llm-eval-harness](https://github.com/Mayur074/llm-eval-harness).
 
-Status: day 5 of 14 (see [ROADMAP.md](ROADMAP.md) and [PROGRESS.md](PROGRESS.md)). Done: messages, typed tools, the chat model interface, budgets, the single tool-loop agent, span tracing to JSONL with a summary CLI, retries for transient model errors, real backends (OpenAI-compatible servers including vLLM and Ollama, and Anthropic) with repair of malformed tool-call arguments, a disk cache for replaying runs, the benchmark tools (BM25 search and read over per-question passages, an exact calculator, a sandboxed Python runner), and the coordination layer (a typed blackboard with per-role write rules and a hash-chained event log, a routed message bus, and roles as JSON-serialisable configs with budget shares). No experiment has been run yet, so there are no results below.
+Status: day 6 of 14 (see [ROADMAP.md](ROADMAP.md) and [PROGRESS.md](PROGRESS.md)). Done: messages, typed tools, the chat model interface, budgets, the single tool-loop agent, span tracing to JSONL with a summary CLI, retries for transient model errors, real backends (OpenAI-compatible servers including vLLM and Ollama, and Anthropic) with repair of malformed tool-call arguments, a disk cache for replaying runs, the benchmark tools (BM25 search and read over per-question passages, an exact calculator, a sandboxed Python runner), and the coordination layer (a typed blackboard with per-role write rules and a hash-chained event log, a routed message bus, and roles as JSON-serialisable configs with budget shares), and the orchestrator (the planner writes a typed plan of steps with roles and dependencies, the orchestrator runs it, checks each role's output contract, re-plans on failure and stops on budget; a loop guardrail stops agents that repeat the same tool call with the same result). No experiment has been run yet, so there are no results below.
 
 ## The problem
 
@@ -19,8 +19,9 @@ Multi-agent setups are often presented as an upgrade over one agent with tools, 
 ```mermaid
 flowchart LR
     Q[question] --> O[orchestrator]
-    O --> P[planner<br/>day 6]
-    P -->|typed plan| O
+    O --> P[planner]
+    P -->|typed plan<br/>checked by set_plan| O
+    O -->|step failed: re-plan| P
     O --> R[researcher<br/>BM25 search, read]
     O --> C[coder / analyst<br/>calculator, python sandbox]
     R --> S[(blackboard<br/>typed state, write rules,<br/>event log)]
@@ -41,7 +42,7 @@ flowchart LR
     M --> CC[CachedChatModel<br/>disk cache] --> BK[OpenAI-compatible / Anthropic<br/>argument repair] --> HT[Transport<br/>urllib, fake, recording]
 ```
 
-Every role is a `ToolAgent` built from a `RoleConfig` (system prompt, tool subset, budget share); the budget tracker is shared, so the team can't spend more than the run's total. Agents change the blackboard only through write tools generated from the fields they are allowed to write, and talk through a bus whose routes limit who may message whom.
+The orchestrator asks the planner for a `Plan` (steps, each with a role and dependencies), runs the steps in dependency order, and checks after each one that the role wrote what its contract requires. A failed step fails the plan, and the planner is told why and what is done. Every role is a `ToolAgent` built from a `RoleConfig` (system prompt, tool subset, budget share); the budget tracker is shared, so the team can't spend more than the run's total. Agents change the blackboard only through write tools generated from the fields they are allowed to write, and talk through a bus whose routes limit who may message whom.
 
 ## What exists today
 
@@ -54,7 +55,7 @@ Every role is a `ToolAgent` built from a `RoleConfig` (system prompt, tool subse
 | `mas.llm.repair` | `parse_arguments` fixes the argument mistakes small models make (code fences, trailing commas, Python literals, single-quoted dicts, surrounding prose, double encoding) and records each fix on the `ToolCall`. Cut-off JSON is never completed: it becomes an `arguments_error`, which the tool layer returns to the model as a `malformed_arguments` result. `extract_text_tool_calls` turns `<tool_call>` blocks in reply text (Qwen without a server tool parser) into real calls. |
 | `mas.llm.cache` | `CachedChatModel`: content-addressed disk cache keyed on model and endpoint, messages, tools and decoding parameters. Deterministic requests only by default; errors are never cached; hits keep their original usage so a replay hits the same budget stops. Atomic writes, corrupt entries treated as misses. `read_only` mode checks a replay is complete. |
 | `mas.budget` | `Budget` (steps, tool calls, tokens, cost, wall time) and `BudgetTracker`, checked before each model or tool call. Trackers nest: a sub-agent's spending is charged to its parent too. |
-| `mas.agent` | `ToolAgent`: the model, tools, repeat loop. Returns an `AgentResult` with the answer, stop reason (`final_answer`, `budget`, `error`), full transcript, tool results and usage. Every run is traced and every model call goes through the retry policy. |
+| `mas.agent` | `ToolAgent`: the model, tools, repeat loop. Returns an `AgentResult` with the answer, stop reason (`final_answer`, `budget`, `guardrail`, `error`), full transcript, tool results and usage. Every run is traced and every model call goes through the retry policy. |
 | `mas.retry` | `RetryPolicy` (capped exponential backoff, full or equal jitter, Retry-After honoured) and `call_with_retries`. Only `TransientModelError` is retried; each retry is charged to the run budget's `max_retries`, and a wait that would overrun the wall-time budget is not started. `error_from_status` and `parse_retry_after` for the HTTP backends. |
 | `mas.tracing` | `Tracer` opens nested spans (`run`, `agent`, `model_call`, `tool_call`) found through a context variable, with usage, attributes and events (retries). Sinks: in-memory and JSONL. `read_trace`, `summarize`, `render_tree`, and the `mas-trace` CLI. Prompt and output capture can be turned off or truncated. |
 | `mas.tools.corpus` | `Corpus`: Okapi BM25 (Lucene IDF, k1 = 1.2, b = 0.75) over title plus text of a small passage set, with deterministic tie-breaking and the best-matching sentence as a snippet. `corpus_tools(corpus)` builds a `search` and a `read` tool for one question's corpus; `read` takes an id or a title, numbers the sentences (so they line up with HotpotQA's supporting-fact indices) and suggests close matches for a wrong name. |
@@ -63,6 +64,9 @@ Every role is a `ToolAgent` built from a `RoleConfig` (system prompt, tool subse
 | `mas.blackboard` | `Blackboard`: a frozen pydantic state changed only by `set`/`append` writes. A `WritePolicy` says who may write each field and how (set, append-only, write-once). Each write rebuilds and validates the whole state, so cross-field rules hold after every write. Accepted writes go into an append-only log of `StateEvent`s chained by SHA-256 from the initial state; `verify()` and `replay()` detect edited, dropped or reordered events and rebuild the state, re-checking every rule. Refused writes raise `StateWriteError` with a code and are kept for failure analysis. `blackboard_tools(board, role)` gives an agent `read_state` plus one typed write tool per field it may write. Thread-safe, with optional optimistic concurrency (`expected_version`). |
 | `mas.bus` | `MessageBus`: addressed messages with sequence numbers, per-participant read cursors, broadcasts, reply threads, and routes limiting who may message whom. Overlong or empty messages, unknown recipients, forbidden routes and replies to messages never received are refused with a `RoutingError` code. `bus_tools(bus, role)` gives `read_messages` and a `send_message` whose `to` is an enum of allowed recipients. |
 | `mas.roles`, `mas.team` | `RoleConfig` and `TeamConfig`: roles as validated data (prompt, tool names, budget share, decoding overrides) that round-trip through JSON. `TeamConfig.check()` cross-checks a team against the tool registry and write policy before any model call. `share_budget` splits each cap of a run budget; `build_agent` makes the `ToolAgent`. `mas.team` has the benchmark team's `TaskState` (question, plan, evidence, draft, critique, verdict, final answer), its write policy, and the default planner, researcher, coder and critic. |
+| `mas.plan` | `Plan` and `PlanStep`: steps with an id, a role, an instruction and dependencies, validated as a DAG (unique ids, known dependencies, no cycles) with `order()` (Kahn's algorithm, stable), `depth()`, `ready()`, `downstream()` and a `fingerprint()` that ignores renumbering. `check_plan` fits a plan to a team and `PlanLimits` (roles, length, dependency depth, not a repeat of a failed plan). `plan_tool` is the planner's `set_plan`: the Plan schema with the role as an enum, refusals as tool errors with codes (`invalid_plan`, `unknown_role`, `plan_too_long`, `plan_too_deep`, `repeated_plan`). |
+| `mas.guardrails` | `LoopDetector`: counts identical tool outcomes (tool, canonical arguments, result) in one agent run, adds a note at the second and stops the run at the third (`GuardrailTripped`, stop reason `guardrail`). Keyed on the result as well, so `read_state` after a new write is not a repeat. `missing_outputs` checks a role's output contract (`RoleConfig.must_write`) from the board's event log. |
+| `mas.orchestrator` | `Orchestrator`: plan, execute steps in dependency order (one agent turn each, with the replies of the steps it depends on), retry a step once when it misses its contract or trips the loop guardrail, re-plan on failure (at most `max_replans`), stop on the run budget or `max_step_runs`, and write the final answer from the draft unless the critic's current verdict is negative. Each role keeps one budget share for the whole question. Returns a `TeamResult` with every plan and every turn (`StepRecord`: status, agent stop, reply, reason, usage). |
 
 ## Quick start
 
@@ -183,6 +187,28 @@ print(default_team().bus().recipients_of("critic"))      # ['orchestrator']
 
 `python scripts/bench_coordination.py` measures the layer. On a 2 vCPU Intel Xeon @ 2.10 GHz with Python 3.13 (median of 7 runs of 200): a blackboard set takes about 13 us, an append 14 us on an empty list and 28 us with 500 items (every write revalidates the whole state, so cost grows with state size); replaying 1,000 events takes 17 to 24 ms; a bus send plus receive about 5 us. The cost that matters is elsewhere: the coordination tools add 1,683 to 2,666 characters of JSON schema to each role's request (the researcher's own search and read tools are 974), and that is paid on every model call.
 
+### Orchestrated team
+
+```
+python examples/orchestrated_team.py traces/orchestrated.jsonl
+```
+
+All four roles are scripted to make the mistakes small models make: the planner assigns a step to a role that doesn't exist (refused, fixed in the same turn), the researcher repeats a search until the loop guardrail stops it, the coder answers in prose without writing anything (it misses its contract twice, so the plan fails), and on re-plan the planner first resubmits the failed plan (refused as `repeated_plan`). The run still ends with the right answer:
+
+```
+plan 0  plan planner    done
+plan 0  s1   researcher failed  (guardrail: loop: search called 3 times with the same arguments and the same result)
+plan 0  s1   researcher done
+plan 0  s2   coder      failed  (the turn ended without writing any of ['evidence', 'draft_answer'] ...)
+plan 0  s2   coder      failed  (...)
+plan 1  plan planner    done
+plan 1  s1   coder      done
+plan 1  s2   critic     done
+answered: 47  plans 2  turns 8  model calls 20
+```
+
+The typed plan has a cost: the planner's tool schemas grow from 1,683 characters (plan as a list of strings, day 5) to 2,727, about 1,000 characters more on every planner call. Day 9 measures whether that matters against the pilot's token counts.
+
 ## Results
 
 None yet. The experiments (single vs multi-agent vs multi-agent with critic on GSM8K and HotpotQA; critic value; budget sensitivity) are planned for days 9 to 12. Every number that appears here will come from a real run, with the commands to reproduce it.
@@ -205,12 +231,18 @@ None yet. The experiments (single vs multi-agent vs multi-agent with critic on G
 - **State and messages are separate.** The blackboard records what the team knows (evidence, drafts, verdicts); the bus carries requests between agents. Mixing them would fill the state with chatter and make "what did the team know when it answered" hard to read off.
 - **Roles are data.** A role is a prompt, tool names and a budget share, validated and saved as JSON with each experiment, so the single-agent baseline and the team are built from the same parts and the exact configuration is on record. `TeamConfig.check()` catches a misspelled tool name at setup instead of as an error on every question.
 - **The baseline is the building block.** The single-agent baseline is the exact loop every team member runs, so a difference between systems comes from the coordination, not from a better-tuned loop.
+- **The plan is data the orchestrator checks, not text it parses.** The planner saves a `Plan` through a tool whose schema is the plan's own schema, so structure errors (a cycle, a missing dependency, a role that doesn't exist) come back as tool errors while the planner can still fix them, instead of surfacing as a confusing failure three steps later. Role names are an enum in the schema, so a constrained decoder can't produce a wrong one at all.
+- **Output contracts are read from the event log.** A step is done when the role wrote one of its `must_write` fields during its turn, checked against the board's log, not when the model says it is done. Small models often answer in prose and never call the write tool; that is now a counted failure with a specific retry message instead of a silent empty state.
+- **Loops are repeated outcomes, not repeated calls.** Counting (tool, arguments, result) instead of (tool, arguments) needs no list of tools that are safe to repeat: reading the state after someone else wrote is new information, searching the same words again is not.
+- **Re-plans can't repeat a failed plan, and can't reset budgets.** A failed plan's fingerprint (roles, normalised instructions and edges, ids ignored) is refused on re-plan, and each role keeps one budget share for the whole question, so re-planning can't be used to loop around the budget.
+- **Sequential steps for now.** The plan's dependency graph says which steps could run in parallel, and the board is thread-safe, but steps run one at a time so per-turn usage is exact and traces are easy to read. Parallel execution is a contained change if latency turns out to matter.
 
 ## Layout
 
 ```
 src/mas/        package (messages, tools/, llm/ with backends, repair and cache, budget, retry, tracing/,
-                agent, blackboard, bus, roles, team)
+                agent, blackboard, bus, roles, team, plan, guardrails,
+                orchestrator)
 examples/       runnable offline examples
 scripts/        smoke test for live backends, small benchmarks (tracing, cache, tools, coordination)
 tests/          pytest suite, offline
