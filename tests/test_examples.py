@@ -83,3 +83,29 @@ def test_bench_coordination_script_runs(capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "replay 1000 events" in out
     assert out.strip().splitlines()[-1].startswith("critic")
+
+
+def test_orchestrated_team_example(tmp_path, capsys):
+    mod = runpy.run_path(str(ROOT / "examples" / "orchestrated_team.py"))
+    path = tmp_path / "orchestrated.jsonl"
+    result = mod["main"](str(path))
+    out = capsys.readouterr().out.splitlines()
+    assert out[-1] == "answered: 47  plans 2  turns 8  model calls 20"
+    assert [(s.plan_index, s.step_id, s.status) for s in result.steps] == [
+        (0, "plan", "done"),
+        (0, "s1", "failed"),
+        (0, "s1", "done"),
+        (0, "s2", "failed"),
+        (0, "s2", "failed"),
+        (1, "plan", "done"),
+        (1, "s1", "done"),
+        (1, "s2", "done"),
+    ]
+    s = summarize(read_trace(path))
+    assert (s.traces, s.orphans) == (1, 0)
+    planner = next(t for t in s.tools if t.name == "set_plan")
+    assert planner.error_types == {"unknown_role": 1, "repeated_plan": 1}
+    assert next(a for a in s.agents if a.name == "researcher").stop_reasons == {
+        "final_answer": 1,
+        "guardrail": 1,
+    }
