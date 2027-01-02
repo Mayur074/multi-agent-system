@@ -43,6 +43,16 @@ class BudgetExceeded(AgentStop):
         super().__init__(f"budget exceeded: {resource} used {used:g} of {limit:g}")
 
 
+class GuardrailTripped(AgentStop):
+    """A guardrail ended a run on purpose, e.g. the same tool call repeated with the
+    same result. `rule` names the guardrail (``"loop"``), `detail` says what it saw."""
+
+    def __init__(self, rule: str, detail: str) -> None:
+        self.rule = rule
+        self.detail = detail
+        super().__init__(f"guardrail {rule}: {detail}")
+
+
 class ToolDefinitionError(MASError):
     """A tool was defined in a way that can't be exposed to a model."""
 

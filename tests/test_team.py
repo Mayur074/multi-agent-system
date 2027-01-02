@@ -3,6 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
+from mas.plan import Plan
 from mas.team import Evidence, TaskState, default_policy, new_board
 
 
@@ -49,4 +50,4 @@ def test_state_is_frozen_and_strict():
 
 def test_new_board_passes_options_through():
     board = new_board("Q?", clock=lambda: 42.0)
-    assert board.set("planner", "plan", ["a"]).time == 42.0
+    assert board.set("planner", "plan", Plan.chain(("coder", "a"))).time == 42.0

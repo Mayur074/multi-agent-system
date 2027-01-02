@@ -8,11 +8,18 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mas import Blackboard, FieldRule, StateWriteError, WritePolicy
 from mas.blackboard import StateEvent
+from mas.plan import Plan
 from mas.team import Evidence, TaskState, default_policy, new_board
 from mas.tracing import Tracer
 from mas.tracing.spans import MemorySink, counter_ids
 
 Q = "Who built the lighthouse?"
+
+STEP = {"id": "s1", "role": "researcher", "instruction": "x"}
+
+
+def P(*instructions: str) -> Plan:
+    return Plan.chain(*[("researcher", i) for i in instructions])
 
 
 def ticking_clock(start: float = 1000.0):
@@ -35,7 +42,7 @@ def ev(source="Kettle Bay", quote="Its lighthouse was built in 1874."):
 
 
 def filled(board):
-    board.set("planner", "plan", ["find the builder"])
+    board.set("planner", "plan", P("find the builder"))
     board.append("researcher", "evidence", ev())
     board.set("researcher", "draft_answer", "1874")
     board.set("critic", "verdict", "accept")
@@ -47,12 +54,13 @@ def filled(board):
 
 
 def test_set_and_append_update_state_version_and_log(board):
-    e1 = board.set("planner", "plan", ["a", "b"], reason="first plan")
+    e1 = board.set("planner", "plan", P("a", "b"), reason="first plan")
     e2 = board.append("researcher", "evidence", ev())
-    assert board.state.plan == ("a", "b")
+    assert board.state.plan == P("a", "b")
     assert board.state.evidence == (Evidence(**ev()),)
     assert board.version == 2
-    assert (e1.seq, e1.op, e1.value, e1.reason) == (1, "set", ["a", "b"], "first plan")
+    assert (e1.seq, e1.op, e1.reason) == (1, "set", "first plan")
+    assert e1.value == P("a", "b").model_dump(mode="json")
     assert (e2.seq, e2.op, e2.value) == (2, "append", {**ev(), "note": None})
     assert e2.prev_hash == e1.hash
     assert board.head == e2.hash
@@ -68,8 +76,8 @@ def test_append_events_store_only_the_added_item(board):
 
 def test_state_objects_are_immutable_and_old_ones_unchanged(board):
     before = board.state
-    board.set("planner", "plan", ["x"])
-    assert before.plan == ()
+    board.set("planner", "plan", P("x"))
+    assert before.plan is None
     with pytest.raises(ValidationError):
         board.state.plan = ("y",)  # type: ignore[misc]
 
@@ -105,7 +113,8 @@ def test_set_may_write_the_same_value_twice(board):
         ("researcher", "evidence", "append", {**ev(), "extra": 1}, "invalid_value"),
         ("critic", "verdict", "set", "maybe", "invalid_value"),
         ("critic", "verdict", "set", "accept", "invalid_value"),  # no draft yet
-        ("planner", "plan", "set", [f"s{i}" for i in range(13)], "invalid_value"),
+        ("planner", "plan", "set", {"steps": [STEP, STEP]}, "invalid_value"),  # duplicate ids
+        ("planner", "plan", "set", ["a step"], "invalid_value"),  # untyped plan
     ],
 )
 def test_refused_writes(board, author, field, op, value, code):
@@ -122,7 +131,7 @@ def test_permission_message_lists_what_the_author_may_write(board):
     with pytest.raises(StateWriteError, match="'critic' may write: critique, verdict"):
         board.append("critic", "evidence", ev())
     with pytest.raises(StateWriteError, match=r"'stranger' may write: \(none\)"):
-        board.set("stranger", "plan", ["x"])
+        board.set("stranger", "plan", P("x"))
 
 
 def test_cross_field_rule_needs_critique_before_revise(board):
@@ -161,7 +170,7 @@ def test_append_field_respects_max_length(board):
 
 def test_expected_version_gives_optimistic_concurrency(board):
     seen = board.version
-    board.set("planner", "plan", ["a"])  # someone else writes first
+    board.set("planner", "plan", P("a"))  # someone else writes first
     with pytest.raises(StateWriteError) as exc:
         board.set("researcher", "draft_answer", "x", expected_version=seen)
     assert exc.value.code == "stale_version"
@@ -171,7 +180,7 @@ def test_expected_version_gives_optimistic_concurrency(board):
 
 def test_permission_is_checked_before_staleness(board):
     with pytest.raises(StateWriteError) as exc:
-        board.set("critic", "plan", ["x"], expected_version=99)
+        board.set("critic", "plan", P("x"), expected_version=99)
     assert exc.value.code == "permission_denied"
 
 
@@ -239,7 +248,7 @@ def test_write_policy_helpers():
 def test_state_at_every_version(board):
     filled(board)
     assert board.state_at(0) == board.initial
-    assert board.state_at(1).plan == ("find the builder",)
+    assert board.state_at(1).plan == P("find the builder")
     assert board.state_at(2).evidence[0].quote.endswith("1874.")
     assert board.state_at(3).draft_answer == "1874"
     assert board.state_at(3).verdict is None
@@ -260,10 +269,10 @@ def test_snapshot_is_json_and_tracks_head(board):
 
 
 def test_render_selected_fields(board):
-    board.set("planner", "plan", ["a"])
+    board.set("planner", "plan", P("a"))
     text = board.render(["plan", "verdict"])
     assert text.splitlines()[0] == "version 1"
-    assert '"plan": [\n    "a"\n  ]' in text
+    assert '"instruction": "a"' in text
     assert '"verdict": null' in text
     assert "question" not in text
     with pytest.raises(KeyError, match="unknown fields"):
@@ -348,7 +357,7 @@ def test_replay_of_an_empty_log_is_the_initial_state():
 
 
 def test_replayed_board_accepts_new_writes_with_the_given_clock(board):
-    board.set("planner", "plan", ["a"])
+    board.set("planner", "plan", P("a"))
     again = Blackboard.replay(
         TaskState, default_policy(), board.initial, board.events, clock=lambda: 5.0
     )
@@ -376,7 +385,7 @@ def test_subscribers_see_each_event_and_failures_are_contained(board, caplog):
     board.subscribe(seen.append)
     board.subscribe(boom)
     with caplog.at_level(logging.ERROR, logger="mas.blackboard"):
-        e = board.set("planner", "plan", ["a"])
+        e = board.set("planner", "plan", P("a"))
     assert seen == [e]
     assert board.version == 1
     assert "subscriber" in caplog.text
@@ -386,7 +395,7 @@ def test_subscribers_not_called_for_refused_writes(board):
     seen = []
     board.subscribe(seen.append)
     with pytest.raises(StateWriteError):
-        board.set("critic", "plan", ["a"])
+        board.set("critic", "plan", P("a"))
     assert seen == []
 
 
@@ -448,7 +457,7 @@ def test_writes_and_refusals_become_events_on_the_current_span():
 def test_write_values_are_dropped_when_content_capture_is_off():
     board, tracer, sink = traced_board(capture=False)
     with tracer.span("agent", "planner"):
-        board.set("planner", "plan", ["secret step"])
+        board.set("planner", "plan", P("secret step"))
         board.trace_snapshot("x")
     snap, agent = sink.spans
     assert agent.events[0].attributes["value"] is None
@@ -458,21 +467,21 @@ def test_write_values_are_dropped_when_content_capture_is_off():
 
 def test_writes_outside_any_span_are_not_traced_and_do_not_fail():
     board, _tracer, sink = traced_board()
-    board.set("planner", "plan", ["a"])
+    board.set("planner", "plan", P("a"))
     assert sink.spans == []
 
 
 def test_trace_snapshot_writes_a_custom_span_with_the_state():
     board, tracer, sink = traced_board()
     with tracer.span("run", "r"):
-        board.set("planner", "plan", ["a"])
+        board.set("planner", "plan", P("a"))
         with pytest.raises(StateWriteError):
-            board.set("critic", "plan", ["b"])
+            board.set("critic", "plan", P("b"))
         snap = board.trace_snapshot("after_planner")
     span = next(s for s in sink.spans if s.kind == "custom")
     assert span.name == "state:after_planner"
     assert span.parent_id == next(s for s in sink.spans if s.kind == "run").span_id
-    assert span.attributes["state"]["plan"] == ["a"]
+    assert span.attributes["state"]["plan"]["steps"][0]["instruction"] == "a"
     assert span.attributes["version"] == snap.version == 1
     assert span.attributes["head"] == snap.head
     assert span.attributes["rejections"] == 1

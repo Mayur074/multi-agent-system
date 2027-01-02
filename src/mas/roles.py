@@ -33,6 +33,7 @@ from mas.blackboard import WritePolicy
 from mas.budget import Budget, BudgetTracker
 from mas.bus import BROADCAST, MessageBus
 from mas.errors import ConfigError
+from mas.guardrails import LoopPolicy
 from mas.llm.base import ChatModel, ChatParams
 from mas.retry import RetryPolicy
 from mas.tools.base import Tool, ToolRegistry
@@ -56,6 +57,9 @@ class RoleConfig(BaseModel):
     tools: tuple[str, ...] = ()
     budget_share: float = Field(gt=0, le=1)
     params: ChatParams | None = Field(None, description="decoding overrides for this role")
+    must_write: tuple[str, ...] = Field(
+        (), description="state fields this role must write in each turn (any one is enough)"
+    )
 
     @model_validator(mode="after")
     def _check(self) -> RoleConfig:
@@ -124,6 +128,11 @@ class TeamConfig(BaseModel):
             missing = [t for t in r.tools if t not in registry]
             if missing:
                 problems.append(f"role {r.name!r} uses unregistered tools {missing}")
+            if policy is not None and r.must_write:
+                allowed = set(policy.writable_by(r.name))
+                cannot = [f for f in r.must_write if f not in allowed]
+                if cannot:
+                    problems.append(f"role {r.name!r} must write {cannot} but may not")
         if policy is not None:
             strangers = sorted(policy.authors() - set(self.participants))
             if strangers:
@@ -194,6 +203,7 @@ def build_agent(
     tracer: Tracer | None = None,
     sleep: Callable[[float], None] = time.sleep,
     rng: random.Random | None = None,
+    loop_policy: LoopPolicy | None = None,
 ) -> ToolAgent:
     """A `ToolAgent` for `role`: its prompt, its tool subset, plus `extra_tools`.
 
@@ -216,4 +226,5 @@ def build_agent(
         tracer=tracer,
         sleep=sleep,
         rng=rng,
+        loop_policy=loop_policy,
     )

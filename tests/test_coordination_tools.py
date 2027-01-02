@@ -8,6 +8,7 @@ from mas import Budget, Message, ToolAgent, blackboard_tools, bus_tools
 from mas.bus import MessageBus
 from mas.llm import ScriptedChatModel, call
 from mas.messages import ToolCall
+from mas.plan import Plan
 from mas.team import default_team, new_board
 from mas.tools import ToolRegistry
 from mas.tracing import Tracer, summarize
@@ -65,9 +66,10 @@ def test_write_once_is_stated_in_the_tool_description():
 
 def test_write_tool_success_message_and_state():
     board = new_board(Q)
-    r = run_tool(blackboard_tools(board, "planner"), "set_plan", value=["a", "b"])
+    plan = {"steps": [{"id": "s1", "role": "researcher", "instruction": "a"}]}
+    r = run_tool(blackboard_tools(board, "planner"), "set_plan", value=plan)
     assert (r.ok, r.content) == (True, "ok: plan updated (state version 1)")
-    assert board.state.plan == ("a", "b")
+    assert board.state.plan == Plan.model_validate(plan)
 
 
 def test_schema_errors_are_caught_before_the_board():
@@ -98,7 +100,7 @@ def test_write_once_via_tool():
 
 def test_read_state_all_and_some_fields():
     board = new_board(Q)
-    board.set("planner", "plan", ["a"])
+    board.set("planner", "plan", Plan.chain(("researcher", "a")))
     tools = blackboard_tools(board, "researcher")
     everything = run_tool(tools, "read_state").content
     assert everything.startswith("version 1")

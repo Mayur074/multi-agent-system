@@ -16,8 +16,15 @@ record a verdict, evidence can't be edited or removed once added (so a
 revised answer has to be supported by what is already there or by new
 evidence), and the final answer is written once, by code, not by a model.
 
-The plan is a list of short strings for now; day 6 replaces it with a typed
-plan of steps with roles and dependencies.
+The plan is a typed `mas.plan.Plan` (steps with a role and dependencies). The
+planner writes it through `mas.plan.plan_tool`, which checks it against the
+team and the plan limits before the board stores it; the board's own schema
+check then runs on top.
+
+Each role has an output contract (`must_write`): the planner must set the
+plan, the researcher and coder must add evidence or set a draft, and the critic
+must record a verdict. The orchestrator checks it from the event log after
+every step.
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mas.blackboard import Blackboard, FieldRule, WritePolicy
+from mas.plan import Plan
 from mas.roles import ORCHESTRATOR, RoleConfig, TeamConfig
 from mas.tracing.spans import Tracer
 
@@ -55,7 +63,7 @@ class TaskState(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     question: str = Field(min_length=1)
-    plan: tuple[str, ...] = Field((), max_length=12, description="short steps, in order")
+    plan: Plan | None = Field(None, description="steps with roles and dependencies")
     evidence: tuple[Evidence, ...] = Field((), max_length=50, description="supporting facts")
     draft_answer: str | None = Field(
         None, min_length=1, max_length=2000, description="the proposed answer"
@@ -104,10 +112,14 @@ _SHARED = (
 
 PLANNER_PROMPT = f"""{_SHARED}
 
-You are the planner. Read the question and write a plan with set_plan: 2 to 6 short steps, \
-in order, each saying what to find or compute (for example "find where X was born", \
-"find when the lighthouse there was built", "subtract the two years"). Do not answer the \
-question yourself. When the plan is set, reply with one line saying it is ready."""
+You are the planner. Read the question and save a plan with set_plan. Each step has an id \
+("s1", "s2", ...), the role that does it, one sentence saying what to find or compute, and \
+depends_on: the ids of steps whose results it needs. Steps that don't need each other's \
+results should not depend on each other. Give lookups to the researcher and arithmetic or \
+code to the coder; add a final critic step when there is an answer to check. Use as few \
+steps as the question needs (usually 2 to 4). Do not answer the question yourself. If you \
+are told an earlier plan failed, plan only the work that is still missing. When the plan is \
+saved, reply with one line saying it is ready."""
 
 RESEARCHER_PROMPT = f"""{_SHARED}
 
@@ -152,6 +164,7 @@ def default_team() -> TeamConfig:
                 system_prompt=PLANNER_PROMPT,
                 tools=(),
                 budget_share=0.10,
+                must_write=("plan",),
             ),
             RoleConfig(
                 name="researcher",
@@ -159,6 +172,7 @@ def default_team() -> TeamConfig:
                 system_prompt=RESEARCHER_PROMPT,
                 tools=("search", "read"),
                 budget_share=0.35,
+                must_write=("evidence", "draft_answer"),
             ),
             RoleConfig(
                 name="coder",
@@ -166,6 +180,7 @@ def default_team() -> TeamConfig:
                 system_prompt=CODER_PROMPT,
                 tools=("calculator", "python"),
                 budget_share=0.30,
+                must_write=("evidence", "draft_answer"),
             ),
             RoleConfig(
                 name="critic",
@@ -173,6 +188,7 @@ def default_team() -> TeamConfig:
                 system_prompt=CRITIC_PROMPT,
                 tools=("search", "read", "calculator"),
                 budget_share=0.15,
+                must_write=("verdict",),
             ),
         ),
         routes={

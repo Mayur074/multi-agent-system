@@ -1,8 +1,9 @@
 """Four roles sharing one blackboard and one message bus. Offline: every model is scripted.
 
 The orchestrator here is a fixed sequence (planner, researcher, coder,
-critic); day 6 replaces it with one that follows the planner's typed plan.
-What this example shows is the coordination layer:
+critic), to show the coordination layer on its own; `orchestrated_team.py`
+shows the orchestrator that follows the planner's typed plan. This example
+shows:
 
 - each role is built from `default_team()`: its prompt, its tool subset and its
   share of one run budget;
@@ -65,11 +66,26 @@ def scripts() -> dict[str, ScriptedChatModel]:
                     [
                         call(
                             "set_plan",
-                            value=[
-                                "find the year Ilse Marek was born",
-                                "find the year the Kettle Bay lighthouse was built",
-                                "subtract the two years",
-                            ],
+                            value={
+                                "steps": [
+                                    {
+                                        "id": "s1",
+                                        "role": "researcher",
+                                        "instruction": "find the year Ilse Marek was born",
+                                    },
+                                    {
+                                        "id": "s2",
+                                        "role": "researcher",
+                                        "instruction": "find when the lighthouse was built",
+                                    },
+                                    {
+                                        "id": "s3",
+                                        "role": "coder",
+                                        "instruction": "subtract the two years",
+                                        "depends_on": ["s1", "s2"],
+                                    },
+                                ]
+                            },
                         )
                     ],
                 ),

@@ -10,6 +10,11 @@ Each run is one `agent` span; inside it every model call is a `model_call` span
 (retried attempts are events on it) and every tool call a `tool_call` span.
 Model calls that fail with a `TransientModelError` are retried under the
 agent's `RetryPolicy`, with every retry charged to the run budget.
+
+With a `LoopPolicy`, repeated identical tool outcomes first get a note in the
+tool result and then stop the run with `stop_reason="guardrail"` (see
+`mas.guardrails`). The baseline experiments run with the same policy as the
+team, so neither side gets a guardrail the other lacks.
 """
 
 from __future__ import annotations
@@ -23,7 +28,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 from mas.budget import Budget, BudgetTracker, BudgetUsage
-from mas.errors import BudgetExceeded, ModelError
+from mas.errors import BudgetExceeded, GuardrailTripped, ModelError
+from mas.guardrails import LoopDetector, LoopPolicy
 from mas.llm.base import ChatModel, ChatParams, ChatResponse
 from mas.messages import Message, ToolCall
 from mas.retry import RetryPolicy, call_with_retries
@@ -32,7 +38,7 @@ from mas.tracing.spans import ActiveSpan, Tracer
 
 logger = logging.getLogger(__name__)
 
-StopReason = Literal["final_answer", "budget", "error"]
+StopReason = Literal["final_answer", "budget", "guardrail", "error"]
 DEFAULT_BUDGET = Budget(max_steps=10)
 DEFAULT_RETRY = RetryPolicy()
 _NO_TRACE = Tracer()
@@ -49,7 +55,8 @@ class AgentResult(BaseModel):
     messages: tuple[Message, ...]
     tool_results: tuple[ToolResult, ...]
     usage: BudgetUsage
-    # Set when stop_reason is "budget" (which limit) or "error" (the message).
+    # Set when stop_reason is "budget" (which limit), "guardrail" (rule: what it saw)
+    # or "error" (the message).
     detail: str | None = None
     # The final answer hit max_tokens, so it may be cut off.
     truncated: bool = False
@@ -79,6 +86,7 @@ class ToolAgent:
         tracer: Tracer | None = None,
         sleep: Callable[[float], None] = time.sleep,
         rng: random.Random | None = None,
+        loop_policy: LoopPolicy | None = None,
     ) -> None:
         self.model = model
         self.name = name
@@ -89,6 +97,7 @@ class ToolAgent:
         self.tracer = tracer or _NO_TRACE
         self._sleep = sleep
         self._rng = rng or random.Random()
+        self.loop_policy = loop_policy
 
     def run(self, task: str, budget: Budget | BudgetTracker | None = None) -> AgentResult:
         """Work on `task` until a final answer or a budget stop.
@@ -118,6 +127,8 @@ class ToolAgent:
             )
             if result.stop_reason == "budget":
                 span.set_status("stopped", f"budget: {result.detail}")
+            elif result.stop_reason == "guardrail":
+                span.set_status("stopped", f"guardrail: {result.detail}")
             elif result.stop_reason == "error":
                 span.set_status("error", result.detail)
             return result
@@ -126,6 +137,7 @@ class ToolAgent:
         messages: list[Message] = [Message.system(self.system_prompt), Message.user(task)]
         results: list[ToolResult] = []
         specs = self.tools.specs() if self.params.tool_choice != "none" else []
+        loops = LoopDetector(self.loop_policy) if self.loop_policy is not None else None
 
         def finish(
             stop: StopReason,
@@ -158,11 +170,20 @@ class ToolAgent:
                 for tool_call in reply.tool_calls:
                     tracker.begin_tool_call()
                     result = self._tool_call(tool_call)
-                    results.append(result)
-                    messages.append(result.to_message())
+                    try:
+                        if loops is not None:
+                            result = loops.observe(tool_call, result)
+                    finally:
+                        # Kept even when the loop guardrail stops the run, so the
+                        # result shows the call that tripped it.
+                        results.append(result)
+                        messages.append(result.to_message())
         except BudgetExceeded as exc:
             logger.info("%s stopped: %s", self.name, exc)
             return finish("budget", detail=exc.resource)
+        except GuardrailTripped as exc:
+            logger.info("%s stopped: %s", self.name, exc)
+            return finish("guardrail", detail=f"{exc.rule}: {exc.detail}")
         except ModelError as exc:
             logger.warning("%s: model error: %s", self.name, exc)
             return finish("error", detail=f"{type(exc).__name__}: {exc}")
